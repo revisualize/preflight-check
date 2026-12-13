@@ -7,7 +7,7 @@
 # Description:  Behavioural tests for the manifest runner and each
 #               individual check, including the silent-pass regressions.
 # Status:       lab-tested
-# Revision:     6
+# Revision:     9
 # Updated:      2026-12-12
 # Requires:     bats, bash 4.2 or newer
 # Included by:  .github/workflows/ci.yml
@@ -37,6 +37,14 @@ teardown() {
 write_manifest() {
   printf '%s\n' "$@" > "${WORK}/manifest"
   printf '%s' "${WORK}/manifest"
+}
+
+# write_fake_tool <name> <output, printf escapes allowed> [exit status]
+# Puts a stub program in ${WORK}/bin so a test controls what a tool prints.
+write_fake_tool() {
+  mkdir -p "${WORK}/bin"
+  printf '#!/bin/sh\nprintf '"'"'%s'"'"'\nexit %s\n' "${2}" "${3:-0}" > "${WORK}/bin/${1}"
+  chmod +x "${WORK}/bin/${1}"
 }
 
 # ---------------------------------------------------------------------
@@ -92,17 +100,18 @@ write_manifest() {
   [[ "${preflight_failure_messages[0]}" == *"free space could not be read"* ]]
 }
 
-@test "disk_space passes when free space exceeds the minimum" {
+@test "disk_space passes on a real filesystem with a minimum of 0" {
   preflight_failure_messages=()
   check_disk_space "${WORK}" 0
   [ "${#preflight_failure_messages[@]}" -eq 0 ]
 }
 
-@test "disk_space fails when free space is below an impossible minimum" {
+@test "disk_space fails when free space is below the minimum and reports MiB" {
+  write_fake_tool df 'Avail\n5242880\n'
   preflight_failure_messages=()
-  check_disk_space "${WORK}" 999999999
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 999999999
   [ "${#preflight_failure_messages[@]}" -eq 1 ]
-  [[ "${preflight_failure_messages[0]}" == *"need 999999999MB"* ]]
+  [[ "${preflight_failure_messages[0]}" == *"has 5 MiB free, need 999999999 MiB"* ]]
 }
 
 # ---------------------------------------------------------------------
@@ -139,9 +148,10 @@ write_manifest() {
   [ "${status}" -eq 2 ]
 }
 
-@test "a missing manifest file is a manifest error" {
+@test "a missing manifest file is a manifest error that names the file" {
   run run_manifest "${WORK}/no_such_manifest"
   [ "${status}" -eq 2 ]
+  [[ "${output}" == *"manifest not found: ${WORK}/no_such_manifest"* ]]
 }
 
 # ---------------------------------------------------------------------
@@ -250,12 +260,13 @@ write_manifest() {
   preflight_failure_messages=()
   check_disk_space "${WORK}" 99999999999999999999
   [ "${#preflight_failure_messages[@]}" -eq 1 ]
-  [[ "${preflight_failure_messages[0]}" == *"not a whole number of megabytes"* ]]
+  [[ "${preflight_failure_messages[0]}" == *"not a whole number of MiB"* ]]
 }
 
 @test "a 15-digit disk_space minimum is accepted and fails as too large" {
+  write_fake_tool df 'Avail\n1073741824\n'
   local manifest; manifest="$(write_manifest "disk_space ${WORK} 999999999999999")"
-  run run_manifest "${manifest}"
+  PATH="${WORK}/bin:${PATH}" run run_manifest "${manifest}"
   [ "${status}" -eq 1 ]
 }
 
@@ -391,8 +402,9 @@ write_manifest() {
 @test "REGRESSION clock_sync tries chronyc when timedatectl cannot verify" {
   mkdir "${WORK}/bin"
   printf '#!/bin/sh\nexit 1\n' > "${WORK}/bin/timedatectl"
-  printf '#!/bin/sh\necho "Leap status     : Normal"\n' > "${WORK}/bin/chronyc"
+  printf '#!/bin/sh\necho "Reference ID    : C0A80001 (time.example.test)"\necho "Leap status     : Normal"\n' > "${WORK}/bin/chronyc"
   chmod +x "${WORK}/bin/timedatectl" "${WORK}/bin/chronyc"
+  ln -s "$(type -P tr)" "${WORK}/bin/tr"
   ln -s "$(type -P grep)" "${WORK}/bin/grep"
   preflight_failure_messages=()
   PATH="${WORK}/bin" check_clock_synchronized
@@ -403,6 +415,7 @@ write_manifest() {
   mkdir "${WORK}/bin"
   printf '#!/bin/sh\necho yes\nexit 1\n' > "${WORK}/bin/timedatectl"
   chmod +x "${WORK}/bin/timedatectl"
+  ln -s "$(type -P tr)" "${WORK}/bin/tr"
   ln -s "$(type -P grep)" "${WORK}/bin/grep"
   preflight_failure_messages=()
   PATH="${WORK}/bin" check_clock_synchronized
@@ -422,6 +435,7 @@ write_manifest() {
   mkdir "${WORK}/bin"
   printf '#!/bin/sh\necho yes\n' > "${WORK}/bin/timedatectl"
   chmod +x "${WORK}/bin/timedatectl"
+  ln -s "$(type -P tr)" "${WORK}/bin/tr"
   ln -s "$(type -P grep)" "${WORK}/bin/grep"
   preflight_failure_messages=()
   PATH="${WORK}/bin" check_clock_synchronized
@@ -432,6 +446,7 @@ write_manifest() {
   mkdir "${WORK}/bin"
   printf '#!/bin/sh\necho no\n' > "${WORK}/bin/timedatectl"
   chmod +x "${WORK}/bin/timedatectl"
+  ln -s "$(type -P tr)" "${WORK}/bin/tr"
   ln -s "$(type -P grep)" "${WORK}/bin/grep"
   preflight_failure_messages=()
   PATH="${WORK}/bin" check_clock_synchronized
@@ -576,8 +591,9 @@ write_manifest() {
 }
 
 @test "a disk_space minimum with a leading zero is compared as decimal" {
+  write_fake_tool df 'Avail\n8388608\n'
   preflight_failure_messages=()
-  check_disk_space "${WORK}" 08
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 08
   [ "${#preflight_failure_messages[@]}" -eq 0 ]
 }
 
@@ -631,13 +647,13 @@ write_manifest() {
   [ "${#preflight_failure_messages[@]}" -eq 1 ]
 }
 
-@test "REGRESSION an exported empty variable named like a checker global fails" {
+@test "REGRESSION an exported empty variable named like a former checker global fails" {
   local manifest; manifest="$(write_manifest 'variable manifest_file_argument')"
   run env -u PREFLIGHT_LIB_ONLY manifest_file_argument= bash "${SCRIPT}" "${manifest}"
   [ "${status}" -eq 1 ]
 }
 
-@test "REGRESSION an exported empty variable named like a runner local fails" {
+@test "REGRESSION an exported empty variable named like a former runner local fails" {
   local manifest; manifest="$(write_manifest 'variable manifest_file')"
   export manifest_file=""
   run run_manifest "${manifest}"
@@ -696,7 +712,7 @@ FAKE_DF
   preflight_failure_messages=()
   PATH="${WORK}/bin:${PATH}" check_command_exists present_but_not_executable
   [ "${#preflight_failure_messages[@]}" -eq 1 ]
-  [[ "${preflight_failure_messages[0]}" == *"not an executable file"* ]]
+  [[ "${preflight_failure_messages[0]}" == *"not an executable regular file"* ]]
 }
 
 @test "REGRESSION bash preflight_check.sh fails a command that is present but not executable" {
@@ -746,4 +762,559 @@ FAKE_DF
   PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
   [ "${#preflight_failure_messages[@]}" -eq 1 ]
   [[ "${preflight_failure_messages[0]}" == *"free space could not be read"* ]]
+}
+
+# ---------------------------------------------------------------------
+# Regression: df output was trimmed until it looked like a number
+# ---------------------------------------------------------------------
+
+@test "REGRESSION disk_space refuses a figure with a space inside it" {
+  write_fake_tool df 'Avail\n1 048576\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+  [[ "${preflight_failure_messages[0]}" == *"could not be read"* ]]
+}
+
+@test "REGRESSION disk_space refuses df output with no header" {
+  write_fake_tool df '1048576\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+  [[ "${preflight_failure_messages[0]}" == *"could not be read"* ]]
+}
+
+@test "disk_space refuses df output with an extra row" {
+  write_fake_tool df 'Avail\n1048576\n2097152\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "disk_space refuses a 19-digit reading as could not be read" {
+  write_fake_tool df 'Avail\n9999999999999999999\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+  [[ "${preflight_failure_messages[0]}" == *"could not be read"* ]]
+}
+
+@test "disk_space passes when free space equals the minimum exactly" {
+  write_fake_tool df 'Avail\n1048576\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  [ "${#preflight_failure_messages[@]}" -eq 0 ]
+}
+
+@test "disk_space compares the largest 18-digit reading without overflow" {
+  write_fake_tool df 'Avail\n999999999999999999\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 953674316406
+  [ "${#preflight_failure_messages[@]}" -eq 0 ]
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 953674316407
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+# ---------------------------------------------------------------------
+# Regression: chronyc output was matched as a substring
+# ---------------------------------------------------------------------
+
+# The stub PATH holds the fake tools, tr, which the checker pipes every
+# tool's output through, and grep, which earlier revisions used to read
+# chronyc output, so running these tests against an earlier revision tests
+# its matching rather than a missing grep.
+chronyc_case() {
+  write_fake_tool chronyc "${1}" "${2:-0}"
+  ln -sf "$(type -P tr)" "${WORK}/bin/tr"
+  ln -sf "$(type -P grep)" "${WORK}/bin/grep"
+  preflight_failure_messages=()
+  PATH="${WORK}/bin" check_clock_synchronized
+}
+
+@test "chronyc with Normal and an external reference passes" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 0 ]
+}
+
+@test "REGRESSION chronyc leap status Not Normal fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Not Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc leap status Normalized fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normalized\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc leap status Insert second passes" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Insert second\n'
+  [ "${#preflight_failure_messages[@]}" -eq 0 ]
+}
+
+@test "REGRESSION chronyc leap status Delete second passes" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Delete second\n'
+  [ "${#preflight_failure_messages[@]}" -eq 0 ]
+}
+
+@test "chronyc leap status Not synchronised fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Not synchronised\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc with two contradicting leap status lines fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\nLeap status     : Not synchronised\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "chronyc with no leap status line fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc in local reference mode fails" {
+  chronyc_case 'Reference ID    : 7F7F0101 ()\nLeap status     : Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc with no reference source fails" {
+  chronyc_case 'Reference ID    : 00000000 ()\nLeap status     : Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "chronyc that confirms but exits non-zero fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\n' 1
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "clock_sync names both verifiers when neither can confirm" {
+  write_fake_tool timedatectl 'no\n'
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Not synchronised\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+  [[ "${preflight_failure_messages[0]}" == *"timedatectl and chronyc could not confirm"* ]]
+}
+
+# ---------------------------------------------------------------------
+# Regression: the manifest was checked by one read and run from another
+# ---------------------------------------------------------------------
+
+@test "REGRESSION the checks come from the one read of the manifest" {
+  local real_cat; real_cat="$(type -P cat)"
+  printf 'command definitely_not_real_tool\n' > "${WORK}/swap_manifest"
+  printf 'command bash\n' > "${WORK}/swap_replacement"
+  mkdir -p "${WORK}/bin"
+  printf '#!/bin/sh\n"%s" "$@"\nstatus=$?\ncp "%s" "%s"\nexit "${status}"\n' "${real_cat}" "${WORK}/swap_replacement" "${WORK}/swap_manifest" > "${WORK}/bin/cat"
+  chmod +x "${WORK}/bin/cat"
+  run env -u PREFLIGHT_LIB_ONLY PATH="${WORK}/bin:${PATH}" bash "${SCRIPT}" "${WORK}/swap_manifest"
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *"definitely_not_real_tool"* ]]
+}
+
+@test "REGRESSION a manifest replaced by a FIFO after it was read does not hang" {
+  local real_cat; real_cat="$(type -P cat)"
+  printf 'command bash\n' > "${WORK}/fifo_manifest"
+  mkdir -p "${WORK}/bin"
+  printf '#!/bin/sh\n"%s" "$@"\nstatus=$?\nrm -f "%s"\nmkfifo "%s"\nexit "${status}"\n' "${real_cat}" "${WORK}/fifo_manifest" "${WORK}/fifo_manifest" > "${WORK}/bin/cat"
+  chmod +x "${WORK}/bin/cat"
+  run timeout 10 env -u PREFLIGHT_LIB_ONLY PATH="${WORK}/bin:${PATH}" bash "${SCRIPT}" "${WORK}/fifo_manifest"
+  [ "${status}" -eq 0 ]
+}
+
+@test "REGRESSION an unreadable manifest is named, not reported as a usage error" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads a mode 000 file"
+  printf 'command bash\n' > "${WORK}/unreadable_manifest"
+  chmod 000 "${WORK}/unreadable_manifest"
+  run run_manifest "${WORK}/unreadable_manifest"
+  chmod 600 "${WORK}/unreadable_manifest"
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *"could not be read (permission denied): ${WORK}/unreadable_manifest"* ]]
+}
+
+@test "an inline comment after a directive is ignored" {
+  local manifest; manifest="$(write_manifest 'command bash # the job runs under bash')"
+  run run_manifest "${manifest}"
+  [ "${status}" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------
+# Regression: inherited shell state changed the verdict or the report
+# ---------------------------------------------------------------------
+
+@test "REGRESSION an inherited errexit still prints the report" {
+  local manifest; manifest="$(write_manifest 'command definitely_not_real_tool')"
+  run env -u PREFLIGHT_LIB_ONLY SHELLOPTS=errexit bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *"PREFLIGHT FAILED"* ]]
+}
+
+@test "REGRESSION an inherited nocasematch cannot make an upper-case directive valid" {
+  local manifest; manifest="$(write_manifest 'COMMAND bash')"
+  run env -u PREFLIGHT_LIB_ONLY BASHOPTS=nocasematch bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 2 ]
+}
+
+@test "REGRESSION an inherited xtrace does not print a checked variable's value" {
+  local manifest; manifest="$(write_manifest 'variable JOB_TRACE_PROBE')"
+  run env -u PREFLIGHT_LIB_ONLY SHELLOPTS=xtrace JOB_TRACE_PROBE=marker_value_for_trace bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 0 ]
+  [[ "${output}" != *"marker_value_for_trace"* ]]
+}
+
+@test "REGRESSION an exported function named return cannot make the run look sourced" {
+  local manifest; manifest="$(write_manifest 'command definitely_not_real_tool')"
+  run env -u PREFLIGHT_LIB_ONLY "BASH_FUNC_return%%=() { :; }" bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *"PREFLIGHT FAILED"* ]]
+}
+
+@test "REGRESSION an exported function named type cannot answer for command" {
+  local manifest; manifest="$(write_manifest 'command definitely_not_real_tool')"
+  run env -u PREFLIGHT_LIB_ONLY "BASH_FUNC_type%%=() { printf '/bin/ls\n'; }" bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+}
+
+@test "REGRESSION an exported function named df cannot answer for disk_space" {
+  local manifest; manifest="$(write_manifest 'disk_space /no/such/path 1')"
+  run env -u PREFLIGHT_LIB_ONLY "BASH_FUNC_df%%=() { printf 'Avail\n999999999999\n'; }" bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+}
+
+@test "REGRESSION exported functions named builtin and unset cannot stop the reset" {
+  local manifest; manifest="$(write_manifest 'disk_space /no/such/path 1')"
+  run timeout 10 env -u PREFLIGHT_LIB_ONLY "BASH_FUNC_builtin%%=() { :; }" "BASH_FUNC_unset%%=() { :; }" "BASH_FUNC_df%%=() { printf 'Avail\n999999999999\n'; }" bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+}
+
+@test "REGRESSION a BASH_ENV file that defines df cannot answer for disk_space" {
+  printf 'df() { printf "Avail\\n999999999999\\n"; }\n' > "${WORK}/bash_env_file"
+  local manifest; manifest="$(write_manifest 'disk_space /no/such/path 1')"
+  run env -u PREFLIGHT_LIB_ONLY BASH_ENV="${WORK}/bash_env_file" bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+}
+
+@test "sourcing leaves the caller's own functions in place" {
+  run bash -c 'caller_function() { :; }; source "$1"; declare -F caller_function' _ "${SCRIPT}"
+  [ "${status}" -eq 0 ]
+  [ "${output}" = "caller_function" ]
+}
+
+@test "a run read from standard input still runs the manifest" {
+  local manifest; manifest="$(write_manifest 'command definitely_not_real_tool')"
+  run bash -c 'bash -s "$1" < "$2"' _ "${manifest}" "${SCRIPT}"
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *"PREFLIGHT FAILED"* ]]
+}
+
+# ---------------------------------------------------------------------
+# Regression: an exported array passed variable; names are ASCII only
+# ---------------------------------------------------------------------
+
+@test "REGRESSION variable fails for an exported array" {
+  export JOB_ARRAY_PROBE=(value)
+  preflight_failure_messages=()
+  check_variable_set JOB_ARRAY_PROBE
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "variable fails for a name that is not set at all" {
+  unset JOB_NEVER_SET_PROBE
+  preflight_failure_messages=()
+  check_variable_set JOB_NEVER_SET_PROBE
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "a variable name with a non-ASCII letter is a manifest error" {
+  local manifest; manifest="$(write_manifest $'variable JOB_\xc3\x84')"
+  run run_manifest "${manifest}"
+  [ "${status}" -eq 2 ]
+}
+
+# ---------------------------------------------------------------------
+# command and permission rows that had no test
+# ---------------------------------------------------------------------
+
+@test "command fails when an earlier PATH entry is an executable FIFO" {
+  mkdir -p "${WORK}/first" "${WORK}/second"
+  mkfifo "${WORK}/first/fifo_named_tool"
+  chmod 0755 "${WORK}/first/fifo_named_tool"
+  printf '#!/bin/sh\nexit 0\n' > "${WORK}/second/fifo_named_tool"
+  chmod 0755 "${WORK}/second/fifo_named_tool"
+  preflight_failure_messages=()
+  PATH="${WORK}/first:${WORK}/second:${PATH}" check_command_exists fifo_named_tool
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+  [[ "${preflight_failure_messages[0]}" == *"not an executable regular file"* ]]
+}
+
+@test "command fails for a shell builtin with no program of that name on PATH" {
+  mkdir -p "${WORK}/empty"
+  preflight_failure_messages=()
+  PATH="${WORK}/empty" check_command_exists cd
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "writable passes for a writable regular file" {
+  : > "${WORK}/writable_file"
+  preflight_failure_messages=()
+  check_path_writable "${WORK}/writable_file"
+  [ "${#preflight_failure_messages[@]}" -eq 0 ]
+}
+
+@test "writable fails for a regular file without write permission" {
+  [ "$(id -u)" -ne 0 ] || skip "root bypasses file permissions"
+  : > "${WORK}/read_only_file"
+  chmod 0444 "${WORK}/read_only_file"
+  preflight_failure_messages=()
+  check_path_writable "${WORK}/read_only_file"
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "readable fails for an existing file without read permission" {
+  [ "$(id -u)" -ne 0 ] || skip "root bypasses file permissions"
+  : > "${WORK}/unreadable_file"
+  chmod 000 "${WORK}/unreadable_file"
+  preflight_failure_messages=()
+  check_path_readable "${WORK}/unreadable_file"
+  chmod 600 "${WORK}/unreadable_file"
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+# ---------------------------------------------------------------------
+# Regression: tool output and the manifest were cleaned up before parsing
+# ---------------------------------------------------------------------
+
+@test "REGRESSION disk_space refuses df output with a trailing blank line" {
+  write_fake_tool df 'Avail\n1048576\n\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+  [[ "${preflight_failure_messages[0]}" == *"could not be read"* ]]
+}
+
+@test "REGRESSION disk_space refuses a NUL byte inside the df figure" {
+  write_fake_tool df 'Avail\n1\000048576\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION timedatectl output with a NUL byte after yes does not confirm" {
+  write_fake_tool timedatectl 'yes\000\n'
+  ln -sf "$(type -P tr)" "${WORK}/bin/tr"
+  preflight_failure_messages=()
+  PATH="${WORK}/bin" check_clock_synchronized
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "a NUL byte inside a manifest token is a manifest error" {
+  printf 'command ba\000sh\n' > "${WORK}/nul_manifest"
+  run run_manifest "${WORK}/nul_manifest"
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *"a NUL byte or byte 0x01"* ]]
+}
+
+@test "REGRESSION a manifest file named - is read, not standard input" {
+  mkdir -p "${WORK}/dash"
+  printf 'command definitely_not_real_tool\n' > "${WORK}/dash/-"
+  run bash -c 'cd "$1" && printf "command bash\n" | bash "$2" -' _ "${WORK}/dash" "${SCRIPT}"
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *"definitely_not_real_tool"* ]]
+}
+
+# ---------------------------------------------------------------------
+# Regression: a clock verifier that is not a regular file was run
+# ---------------------------------------------------------------------
+
+@test "REGRESSION an executable FIFO named timedatectl is passed over for chronyc" {
+  mkdir -p "${WORK}/bin"
+  mkfifo "${WORK}/bin/timedatectl"
+  chmod 0755 "${WORK}/bin/timedatectl"
+  write_fake_tool chronyc 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\n'
+  ln -sf "$(type -P tr)" "${WORK}/bin/tr"
+  run timeout 10 bash -c 'source "$1"; PATH="$2"; check_clock_synchronized; printf "failures=%s\n" "${#preflight_failure_messages[@]}"' _ "${SCRIPT}" "${WORK}/bin"
+  [ "${status}" -eq 0 ]
+  [ "${output}" = "failures=0" ]
+}
+
+@test "an executable FIFO named chronyc fails clock_sync without hanging" {
+  mkdir -p "${WORK}/bin"
+  mkfifo "${WORK}/bin/chronyc"
+  chmod 0755 "${WORK}/bin/chronyc"
+  run timeout 10 bash -c 'source "$1"; PATH="$2"; check_clock_synchronized; printf "failures=%s\n" "${#preflight_failure_messages[@]}"' _ "${SCRIPT}" "${WORK}/bin"
+  [ "${status}" -eq 0 ]
+  [ "${output}" = "failures=1" ]
+}
+
+# ---------------------------------------------------------------------
+# Regression: chronyc fields that looked wrong were skipped, not refused
+# ---------------------------------------------------------------------
+
+@test "REGRESSION chronyc with a malformed second Leap status line fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\nLeap status     :\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc with a malformed second Reference ID line fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nReference ID    : BAD\nLeap status     : Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "chronyc with two well-formed Reference ID lines fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nReference ID    : C0A80002 (time.example.test)\nLeap status     : Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "chronyc with an indented Leap status line fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\n  Leap status     : Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+# ---------------------------------------------------------------------
+# Regression: sourcing and the reset were fooled by how Bash was started
+# ---------------------------------------------------------------------
+
+@test "REGRESSION sourcing with the script as \$0 runs nothing and returns" {
+  local manifest; manifest="$(write_manifest 'command definitely_not_real_tool')"
+  run bash -c 'source "$0"; printf "still_here\n"' "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 0 ]
+  [ "${output}" = "still_here" ]
+}
+
+@test "REGRESSION a BASH_ENV alias for builtin cannot stop the reset" {
+  printf 'alias builtin=":"\nalias unset=":"\n' > "${WORK}/alias_env"
+  local manifest; manifest="$(write_manifest 'command definitely_not_real_tool')"
+  run timeout 10 env -u PREFLIGHT_LIB_ONLY BASHOPTS=expand_aliases BASH_ENV="${WORK}/alias_env" bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *"PREFLIGHT FAILED"* ]]
+}
+
+@test "REGRESSION an inherited POSIXLY_CORRECT still runs the checks" {
+  local manifest; manifest="$(write_manifest 'command definitely_not_real_tool')"
+  run env -u PREFLIGHT_LIB_ONLY POSIXLY_CORRECT=1 bash "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *"PREFLIGHT FAILED"* ]]
+}
+
+@test "bash -p runs the checks even with an inherited noexec" {
+  local manifest; manifest="$(write_manifest 'command definitely_not_real_tool')"
+  run env -u PREFLIGHT_LIB_ONLY SHELLOPTS=noexec bash -p "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *"PREFLIGHT FAILED"* ]]
+}
+
+@test "bash -p keeps an inherited xtrace and PS4 from printing a checked value" {
+  local manifest; manifest="$(write_manifest 'variable JOB_TRACE_PROBE')"
+  run env -u PREFLIGHT_LIB_ONLY SHELLOPTS=xtrace 'PS4=+${JOB_TRACE_PROBE} ' JOB_TRACE_PROBE=marker_value_for_ps4 bash -p "${SCRIPT}" "${manifest}"
+  [ "${status}" -eq 0 ]
+  [[ "${output}" != *"marker_value_for_ps4"* ]]
+}
+
+@test "REGRESSION variable fails for an exported nameref when sourced" {
+  declare -n preflight_test_probe_reference=HOME 2>/dev/null || skip "this Bash has no namerefs"
+  unset -n preflight_test_probe_reference
+  run bash -c 'source "$1"; JOB_NAMEREF_TARGET=value; declare -nx JOB_NAMEREF_LINK=JOB_NAMEREF_TARGET; check_variable_set JOB_NAMEREF_LINK; printf "failures=%s\n" "${#preflight_failure_messages[@]}"' _ "${SCRIPT}"
+  [ "${output}" = "failures=1" ]
+}
+
+
+@test "a caller's DEBUG trap neither hides a verifier's exit status nor is removed" {
+  mkdir -p "${WORK}/bin"
+  printf '#!/bin/sh\necho yes\nexit 1\n' > "${WORK}/bin/timedatectl"
+  chmod +x "${WORK}/bin/timedatectl"
+  ln -sf "$(type -P tr)" "${WORK}/bin/tr"
+  run bash -c 'source "$1"; set -T; trap ":" DEBUG; PATH="$2"; check_clock_synchronized; trap_text="$(trap -p DEBUG)"; printf "failures=%s trap_kept=%s\n" "${#preflight_failure_messages[@]}" "${trap_text:+yes}"' _ "${SCRIPT}" "${WORK}/bin"
+  [ "${output}" = "failures=1 trap_kept=yes" ]
+}
+
+# ---------------------------------------------------------------------
+# Regression: a helper or a stray byte could shorten or bend the input
+# ---------------------------------------------------------------------
+
+# Builds a stub PATH with bash, cat, and a tr that prints only the first
+# line it reads and then fails, so a later failing check would be lost.
+write_failing_tr() {
+  mkdir -p "${WORK}/bin"
+  ln -sf "$(type -P bash)" "${WORK}/bin/bash"
+  ln -sf "$(type -P cat)" "${WORK}/bin/cat"
+  ln -sf "$(type -P head)" "${WORK}/bin/head"
+  printf '#!/bin/sh\nhead -n 1\nexit 1\n' > "${WORK}/bin/tr"
+  chmod +x "${WORK}/bin/tr"
+}
+
+@test "REGRESSION a tr that fails after one line cannot shorten the manifest" {
+  write_failing_tr
+  printf 'command bash\ncommand definitely_not_real_tool\n' > "${WORK}/two_checks"
+  run env PATH="${WORK}/bin" bash "${SCRIPT}" "${WORK}/two_checks"
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *"could not be read in full"* ]]
+}
+
+@test "REGRESSION a NUL byte cannot make a manifest path name a real file" {
+  mkdir -p "${WORK}/a"$'\001'"b"
+  printf 'directory %s/a\000b\n' "${WORK}" > "${WORK}/nul_path"
+  run run_manifest "${WORK}/nul_path"
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *"a NUL byte or byte 0x01"* ]]
+}
+
+@test "REGRESSION chronyc with a NUL byte in the reference name fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time\000example)\nLeap status     : Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc with a NUL byte hiding a second Leap status line fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\n\000Leap status     : Not synchronised\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc with a tab-indented second Leap status line fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\n\tLeap status     : Not synchronised\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION chronyc with a lowercase second Reference ID line fails" {
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\nreference id    : 7F7F0101 ()\n'
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION disk_space refuses df output without a final newline" {
+  write_fake_tool df 'Avail\n1048576'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+  [[ "${preflight_failure_messages[0]}" == *"could not be read"* ]]
+}
+
+@test "REGRESSION timedatectl output without a final newline does not confirm" {
+  write_fake_tool timedatectl 'yes'
+  ln -sf "$(type -P tr)" "${WORK}/bin/tr"
+  preflight_failure_messages=()
+  PATH="${WORK}/bin" check_clock_synchronized
+  [ "${#preflight_failure_messages[@]}" -eq 1 ]
+}
+
+@test "REGRESSION an executable FIFO named tr stops the run without hanging" {
+  mkdir -p "${WORK}/bin"
+  mkfifo "${WORK}/bin/tr"
+  chmod 0755 "${WORK}/bin/tr"
+  ln -sf "$(type -P cat)" "${WORK}/bin/cat"
+  printf 'command bash\n' > "${WORK}/one_check"
+  run timeout 10 env PATH="${WORK}/bin" "$(type -P bash)" "${SCRIPT}" "${WORK}/one_check"
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *"cat and tr must be executable regular files"* ]]
+}
+
+@test "REGRESSION an executable FIFO named df fails disk_space without hanging" {
+  mkdir -p "${WORK}/bin"
+  mkfifo "${WORK}/bin/df"
+  chmod 0755 "${WORK}/bin/df"
+  run timeout 10 bash -c 'source "$1"; PATH="$2:${PATH}"; check_disk_space "$3" 1; printf "failures=%s %s\n" "${#preflight_failure_messages[@]}" "${preflight_failure_messages[0]:-}"' _ "${SCRIPT}" "${WORK}/bin" "${WORK}"
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == "failures=1 "*"df is not an executable regular file"* ]]
+}
+
+@test "real tools still pass through the stricter capture" {
+  write_fake_tool df 'Avail\n1048576\n'
+  preflight_failure_messages=()
+  PATH="${WORK}/bin:${PATH}" check_disk_space "${WORK}" 1
+  chronyc_case 'Reference ID    : C0A80001 (time.example.test)\nLeap status     : Normal\n'
+  [ "${#preflight_failure_messages[@]}" -eq 0 ]
 }
