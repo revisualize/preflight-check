@@ -116,4 +116,3 @@ A badge reports the latest run of those checks. What the tool needs on your own 
 ## License
 
 See [LICENSE](LICENSE). This code is published for viewing as a sample of the author's work. All rights reserved.
-```
